@@ -139,6 +139,11 @@ static void boot_ready_sequence(void)
 }
 
 #define LINK_BLINK_PERIOD_S 5
+#define BACKLOG_LED_SECONDS 60
+// Ring packets are 444-byte records (RAW_AUDIO_PACKET_BYTES). Pocket measured
+// 181.1 audio seconds / 1914 records = 0.094619 s/record (INFO pending_s,
+// secondsPerRecord from decoded PCM). Round up 60 * 1914 / 181.1 = 635 records.
+#define BACKLOG_LED_PACKETS ((BACKLOG_LED_SECONDS * 1914U * 10U + 1811U - 1U) / 1811U)
 
 void set_led_state()
 {
@@ -170,6 +175,12 @@ void set_led_state()
     }
 #endif
 
+    // Purple = audio on the card waiting for the phone (Finn, 2026-11-04).
+#ifdef CONFIG_OMI_ENABLE_OFFLINE_STORAGE
+    bool backlog = sd_ring_backlog_packets() >= BACKLOG_LED_PACKETS;
+#else
+    bool backlog = false;
+#endif
     bool green = false;
     bool blue = false;
     bool red = false;
@@ -183,10 +194,13 @@ void set_led_state()
 #endif
         {
             green = blink_toggle;
-            blue = !blink_toggle && is_streaming;
-            red = !blink_toggle && !is_connected;
+            blue = !blink_toggle && (backlog || is_streaming);
+            red = !blink_toggle && (backlog || !is_connected);
             blink_toggle = !blink_toggle;
         }
+    } else if (backlog) {
+        red = true;
+        blue = true;
     } else if (is_streaming) {
         blue = true;
     } else if (is_connected) {
@@ -205,7 +219,7 @@ void set_led_state()
 #ifdef CONFIG_OMI_ENABLE_OFFLINE_STORAGE
     link_trouble = link_trouble || sd_ring_has_backlog();
 #endif
-    if (!is_charging && link_trouble && link_blink_tick == 0) {
+    if (!is_charging && !backlog && link_trouble && link_blink_tick == 0) {
         green = true;
         blue = false;
         red = false;

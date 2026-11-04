@@ -240,6 +240,15 @@ static uint64_t ring_used_packets(void)
     return committed + (current_batch_base_seq + current_batch_packets - ring_state.write_seq);
 }
 
+uint32_t sd_ring_backlog_packets(void)
+{
+    // Same lock-free snapshot as sd_ring_has_backlog; no SD worker round trip.
+    uint64_t write_seq = ring_state.write_seq;
+    uint64_t read_seq = ring_state.read_seq;
+    uint64_t packets = write_seq > read_seq ? write_seq - read_seq : 0;
+    return packets > UINT32_MAX ? UINT32_MAX : (uint32_t) packets;
+}
+
 bool sd_ring_has_backlog(void)
 {
     return ring_state.write_seq != ring_state.read_seq;
