@@ -351,7 +351,7 @@ static const struct bt_data bt_sd[] = {
 
 /* Link trouble (est #4639, 2026-10-09: a -96 dBm link stalled ~90% of live audio to the
  * SD ring). Counted per connection for 19B10005; the last trouble (a stall, or the link
- * dropping) drives the LED's green blink (transport_link_flaky). */
+ * dropping) remains diagnostic-only; short flaps no longer change the LED. */
 #define LINK_FLAKY_MS (60 * MSEC_PER_SEC)
 static atomic_t link_stall_events;
 static atomic_t link_stalled_frames;
@@ -389,7 +389,7 @@ static ssize_t audio_link_read_characteristic(struct bt_conn *conn,
     sys_put_le16(current_mtu, value + 9);
     sys_put_le32((uint32_t) atomic_get(&link_stall_events), value + 15);
     sys_put_le32((uint32_t) atomic_get(&link_stalled_frames), value + 19);
-    value[23] = audio_link_stalled ? 1 : 0;
+    value[23] = (audio_link_stalled ? 1 : 0) | (transport_link_flaky() ? 2 : 0);
     return bt_gatt_attr_read(conn, attr, buf, len, offset, value, sizeof(value));
 }
 
