@@ -1,5 +1,6 @@
 #include "button.h"
 
+#include <string.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/l2cap.h>
@@ -17,7 +18,6 @@
 #include "led.h"
 #include "mic.h"
 #include "speaker.h"
-#include <string.h>
 #include "transport.h"
 #include "wdog_facade.h"
 #ifdef CONFIG_OMI_ENABLE_OFFLINE_STORAGE
@@ -27,7 +27,8 @@
 LOG_MODULE_REGISTER(button, CONFIG_LOG_DEFAULT_LEVEL);
 
 extern bool is_off;
-extern bool is_muted;
+#include "settings.h"
+void mode_led_feedback(void);
 void set_led_state(void); // main.c
 
 static void button_ccc_config_changed_handler(const struct bt_gatt_attr *attr, uint16_t value);
@@ -42,6 +43,41 @@ static struct bt_uuid_128 button_uuid =
 static struct bt_uuid_128 button_characteristic_data_uuid =
     BT_UUID_INIT_128(BT_UUID_128_ENCODE(0x23BA7925, 0x0000, 0x1000, 0x7450, 0x346EAC492E92));
 
+#define PENDING_MODE_TAPS 64
+static struct {
+    int64_t at;
+    bool listening;
+} mode_taps[PENDING_MODE_TAPS];
+static uint8_t mode_tap_count;
+
+static void flush_mode_taps(void);
+
+static struct bt_uuid_128 mode_uuid =
+    BT_UUID_INIT_128(BT_UUID_128_ENCODE(0x23BA7926, 0x0000, 0x1000, 0x7450, 0x346EAC492E92));
+static ssize_t
+mode_read(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf, uint16_t len, uint16_t offset)
+{
+    flush_mode_taps();
+    /* The phone waits for the pending event count to reach zero before audio setup. */
+    uint8_t mode[2] = {app_settings_get_listening(), mode_tap_count};
+    return bt_gatt_attr_read(conn, attr, buf, len, offset, mode, sizeof(mode));
+}
+static ssize_t mode_write(struct bt_conn *conn,
+                          const struct bt_gatt_attr *attr,
+                          const void *buf,
+                          uint16_t len,
+                          uint16_t offset,
+                          uint8_t flags)
+{
+    if (offset || len != 1 || *(const uint8_t *) buf > 1) {
+        return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+    }
+    if (app_settings_save_listening(*(const uint8_t *) buf)) {
+        return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
+    }
+    mode_led_feedback();
+    return len;
+}
 static struct bt_gatt_attr button_service_attr[] = {
     BT_GATT_PRIMARY_SERVICE(&button_uuid),
     BT_GATT_CHARACTERISTIC(&button_characteristic_data_uuid.uuid,
@@ -51,6 +87,12 @@ static struct bt_gatt_attr button_service_attr[] = {
                            NULL,
                            NULL),
     BT_GATT_CCC(button_ccc_config_changed_handler, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
+    BT_GATT_CHARACTERISTIC(&mode_uuid.uuid,
+                           BT_GATT_CHRC_READ | BT_GATT_CHRC_WRITE,
+                           BT_GATT_PERM_READ | BT_GATT_PERM_WRITE,
+                           mode_read,
+                           mode_write,
+                           NULL),
 };
 
 static struct bt_gatt_service button_service = BT_GATT_SERVICE(button_service_attr);
@@ -118,14 +160,29 @@ static inline void notify_unpress()
     }
 }
 
-static inline void notify_tap()
+static void flush_mode_taps(void)
 {
-    final_button_state[0] = SINGLE_TAP;
-    LOG_INF("Button single tap");
     struct bt_conn *conn = get_current_connection();
-    if (conn != NULL) {
-        bt_gatt_notify(conn, &button_service.attrs[1], &final_button_state, sizeof(final_button_state));
+    if (!conn || !bt_gatt_is_subscribed(conn, &button_service.attrs[1], BT_GATT_CCC_NOTIFY)) {
+        return;
     }
+    while (mode_tap_count) {
+        uint32_t age = MIN(k_uptime_get() - mode_taps[0].at, INT32_MAX / 2);
+        int32_t payload[2] = {SINGLE_TAP, (age << 1) | mode_taps[0].listening};
+        if (bt_gatt_notify(conn, &button_service.attrs[1], payload, sizeof(payload))) {
+            return;
+        }
+        memmove(mode_taps, mode_taps + 1, sizeof(mode_taps[0]) * (--mode_tap_count));
+    }
+}
+static void notify_tap(uint32_t age_ms)
+{
+    if (mode_tap_count == PENDING_MODE_TAPS) {
+        memmove(mode_taps, mode_taps + 1, sizeof(mode_taps[0]) * (--mode_tap_count));
+    }
+    mode_taps[mode_tap_count].at = k_uptime_get() - age_ms;
+    mode_taps[mode_tap_count++].listening = app_settings_get_listening();
+    flush_mode_taps();
 }
 
 /* A double tap the phone didn't get (out of range, not yet subscribed) is kept and
@@ -160,7 +217,8 @@ static inline void notify_double_tap(uint32_t age_ms)
     }
     if (pending_double_tap_count == PENDING_DOUBLE_TAPS) {
         // Keep the newest: shift the oldest out.
-        memmove(&pending_double_taps[0], &pending_double_taps[1],
+        memmove(&pending_double_taps[0],
+                &pending_double_taps[1],
                 sizeof(pending_double_taps[0]) * (PENDING_DOUBLE_TAPS - 1));
         pending_double_tap_count--;
     }
@@ -175,11 +233,12 @@ static void flush_pending_double_taps(void)
         int64_t age = k_uptime_get() - pending_double_taps[0];
         if (age <= PENDING_DOUBLE_TAP_MAX_AGE_MS) {
             if (!send_double_tap((uint32_t) age)) {
-                return;  // not listening yet; try next tick
+                return; // not listening yet; try next tick
             }
             LOG_INF("Queued double tap delivered (%lld ms late)", age);
         }
-        memmove(&pending_double_taps[0], &pending_double_taps[1],
+        memmove(&pending_double_taps[0],
+                &pending_double_taps[1],
                 sizeof(pending_double_taps[0]) * (PENDING_DOUBLE_TAPS - 1));
         pending_double_tap_count--;
     }
@@ -198,9 +257,9 @@ static inline void notify_long_tap()
 #define BUTTON_PRESSED 1
 #define BUTTON_RELEASED 0
 
-#define TAP_THRESHOLD 300  // a press shorter than this is a tap
-#define DOUBLE_TAP_GAP 400 // a second press within this long after a tap's release makes a double tap
-#define LONG_PRESS_TIME 3000  // 3000 ms for long press (power off)
+#define TAP_THRESHOLD 300    // a press shorter than this is a tap
+#define DOUBLE_TAP_GAP 400   // a second press within this long after a tap's release makes a double tap
+#define LONG_PRESS_TIME 3000 // 3000 ms for long press (power off)
 
 typedef enum {
     BUTTON_EVENT_NONE,
@@ -222,6 +281,7 @@ static u_int8_t btn_last_event = BUTTON_EVENT_NONE;
 void check_button_level(struct k_work *work_item)
 {
     current_time = current_time + 1;
+    flush_mode_taps();
     flush_pending_double_taps();
 
     u_int8_t btn_state = was_pressed ? BUTTON_PRESSED : BUTTON_RELEASED;
@@ -278,11 +338,10 @@ void check_button_level(struct k_work *work_item)
         LOG_INF("single tap detected\n");
         btn_last_event = event;
 
-        is_muted = !is_muted;
-        LOG_INF("Mute %s", is_muted ? "on" : "off");
-        set_led_state();
-
-        notify_tap();
+        if (!app_settings_save_listening(!app_settings_get_listening())) {
+            mode_led_feedback();
+            notify_tap((current_time - btn_pending_tap_press_time) * BUTTON_CHECK_INTERVAL);
+        }
     }
 
     // Double tap

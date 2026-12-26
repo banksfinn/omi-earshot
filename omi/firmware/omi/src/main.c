@@ -39,9 +39,6 @@ bool is_connected = false;
 bool is_audio_subscribed = false;
 bool is_charging = false;
 bool is_off = false;
-// Single button tap toggles mute. While muted, mic frames are dropped before the
-// codec (nothing streams or records) and all LEDs are held off.
-bool is_muted = false;
 bool blink_toggle = false;
 
 static void print_reset_reason(void)
@@ -90,9 +87,6 @@ static void mic_handler(int16_t *buffer)
 
     // Hardware AAD (T5838) is handled inside mic.c; the mic callback only
     // forwards audio to the codec here.
-    if (is_muted) {
-        return;
-    }
     int err = codec_receive_pcm(buffer, MIC_BUFFER_SAMPLES);
     if (err) {
         LOG_ERR("Failed to process PCM data: %d", err);
@@ -138,7 +132,37 @@ static void boot_ready_sequence(void)
     k_msleep(10);
 }
 
-#define LINK_BLINK_PERIOD_S 5
+static int64_t disconnected_since;
+static int64_t mode_flash_until;
+
+static void mode_flash_tick(struct k_work *work);
+K_WORK_DELAYABLE_DEFINE(mode_flash_work, mode_flash_tick);
+void mode_led_feedback(void)
+{
+    mode_flash_until = k_uptime_get() + 600;
+    k_work_reschedule(&mode_flash_work, K_NO_WAIT);
+}
+void set_led_state(void);
+static void mode_flash_tick(struct k_work *work)
+{
+    set_led_state();
+    if (k_uptime_get() < mode_flash_until) {
+        k_work_reschedule(&mode_flash_work, K_MSEC(100));
+    }
+}
+
+static void streaming_mode_color(void)
+{
+    if (app_settings_get_listening()) {
+        set_led_pwm(LED_RED, 5);
+        set_led_pwm(LED_GREEN, 5);
+        set_led_pwm(LED_BLUE, 5);
+    } else {
+        set_led_red(false);
+        set_led_green(false);
+        set_led_blue(true);
+    }
+}
 #define BACKLOG_LED_SECONDS 60
 // Ring packets are 444-byte records (RAW_AUDIO_PACKET_BYTES). Pocket measured
 // 181.1 audio seconds / 1914 records = 0.094619 s/record (INFO pending_s,
@@ -153,9 +177,23 @@ void set_led_state()
         return;
     }
 
-    // Muted: LED off is the mute indicator
-    if (is_muted) {
-        led_off();
+    int64_t now = k_uptime_get();
+    if (now < mode_flash_until) {
+        if (((mode_flash_until - now) / 100) % 2) {
+            streaming_mode_color();
+        } else {
+            set_led_red(false);
+            set_led_green(false);
+            set_led_blue(false);
+        }
+        return;
+    }
+    if (is_connected) {
+        disconnected_since = 0;
+    } else if (!disconnected_since) {
+        disconnected_since = now;
+    }
+    if (!is_connected && now - disconnected_since < 30000 && !is_charging) {
         return;
     }
 
@@ -210,24 +248,13 @@ void set_led_state()
         red = true;
     }
 
-    // One green second in every LINK_BLINK_PERIOD_S: the link is flickering (it stalled
-    // audio to the SD ring or dropped in the last minute) or audio is waiting on the ring
-    // for the phone. Charging already uses green, so it's skipped then.
-    static uint8_t link_blink_tick;
-    link_blink_tick = (link_blink_tick + 1) % LINK_BLINK_PERIOD_S;
-    bool link_trouble = transport_link_flaky();
-#ifdef CONFIG_OMI_ENABLE_OFFLINE_STORAGE
-    link_trouble = link_trouble || sd_ring_has_backlog();
-#endif
-    if (!is_charging && !backlog && link_trouble && link_blink_tick == 0) {
-        green = true;
-        blue = false;
-        red = false;
+    if (!is_charging && !backlog && is_streaming) {
+        streaming_mode_color();
+    } else {
+        set_led_green(green);
+        set_led_blue(blue);
+        set_led_red(red);
     }
-
-    set_led_green(green);
-    set_led_blue(blue);
-    set_led_red(red);
 }
 
 static int suspend_unused_modules(void)

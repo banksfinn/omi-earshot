@@ -92,4 +92,7 @@ int app_settings_save_lsm6dsl_time_base(uint64_t epoch_s, uint32_t imu_timestamp
  */
 int app_settings_get_lsm6dsl_time_base(uint64_t *epoch_s, uint32_t *imu_timestamp);
 
+uint8_t app_settings_get_listening(void);
+int app_settings_save_listening(uint8_t listening);
+
 #endif // SETTINGS_H
